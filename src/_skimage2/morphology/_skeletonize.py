@@ -2,6 +2,8 @@
 Algorithms for computing the skeleton of a binary image
 """
 
+import functools
+
 import numpy as np
 from scipy import ndimage as ndi
 
@@ -358,6 +360,43 @@ def thin(image, max_num_iter=None):
 _eight_connect = ndi.generate_binary_structure(2, 2)
 
 
+@functools.cache
+def _medial_axis_lookup_tables():
+    """The two lookup tables of `medial_axis`, indexed by the 3x3 neighborhood
+    configuration of a pixel. They do not depend on the image, so they are built
+    once and reused on every call.
+
+    Returns
+    -------
+    table : ndarray of uint8
+        1 where the center pixel is kept: it is foreground AND (removing it
+        changes the number of 8-connected components in the neighborhood OR
+        the neighborhood has 2 or fewer foreground pixels).
+    cornerness_table : ndarray of int
+        Number of background pixels in the neighborhood.
+    """
+    center_is_foreground = (np.arange(512) & 2**4).astype(bool)
+    table = (
+        center_is_foreground  # condition 1.
+        & (
+            np.array(
+                [
+                    ndi.label(_pattern_of(index), _eight_connect)[1]
+                    != ndi.label(_pattern_of(index & ~(2**4)), _eight_connect)[1]
+                    for index in range(512)
+                ]
+            )  # condition 2
+            | np.array([np.sum(_pattern_of(index)) < 3 for index in range(512)])
+        )
+        # condition 3
+    )
+    table = np.ascontiguousarray(table, dtype=np.uint8)
+    cornerness_table = np.array(
+        [9 - np.sum(_pattern_of(index)) for index in range(512)]
+    )
+    return table, cornerness_table
+
+
 def medial_axis(image, mask=None, return_distance=False, *, rng=None):
     """Compute the medial axis transform of a binary image.
 
@@ -440,37 +479,12 @@ def medial_axis(image, mask=None, return_distance=False, *, rng=None):
            [0, 0, 0, 0, 0, 0, 0]], dtype=uint8)
 
     """
-    global _eight_connect
     if mask is None:
         masked_image = image.astype(bool)
     else:
         masked_image = image.astype(bool).copy()
         masked_image[~mask] = False
-    #
-    # Build lookup table - three conditions
-    # 1. Keep only positive pixels (center_is_foreground array).
-    # AND
-    # 2. Keep if removing the pixel results in a different connectivity
-    # (if the number of connected components is different with and
-    # without the central pixel)
-    # OR
-    # 3. Keep if # pixels in neighborhood is 2 or less
-    # Note that table is independent of image
-    center_is_foreground = (np.arange(512) & 2**4).astype(bool)
-    table = (
-        center_is_foreground  # condition 1.
-        & (
-            np.array(
-                [
-                    ndi.label(_pattern_of(index), _eight_connect)[1]
-                    != ndi.label(_pattern_of(index & ~(2**4)), _eight_connect)[1]
-                    for index in range(512)
-                ]
-            )  # condition 2
-            | np.array([np.sum(_pattern_of(index)) < 3 for index in range(512)])
-        )
-        # condition 3
-    )
+    table, cornerness_table = _medial_axis_lookup_tables()
 
     # Build distance transform
     distance = ndi.distance_transform_edt(masked_image)
@@ -482,12 +496,8 @@ def medial_axis(image, mask=None, return_distance=False, *, rng=None):
     # resulting skeleton: if you process a corner first, that corner will
     # be eroded and the skeleton will miss the arm from that corner. Pixels
     # with fewer neighbors are more "cornery" and should be processed last.
-    # We use a cornerness_table lookup table where the score of a
-    # configuration is the number of background (0-value) pixels in the
-    # 3x3 neighborhood
-    cornerness_table = np.array(
-        [9 - np.sum(_pattern_of(index)) for index in range(512)]
-    )
+    # The score of a configuration is the number of background (0-value)
+    # pixels in its 3x3 neighborhood (cornerness_table).
     corner_score = _table_lookup(masked_image, cornerness_table)
 
     # Define arrays for inner loop
@@ -508,7 +518,6 @@ def medial_axis(image, mask=None, return_distance=False, *, rng=None):
     order = np.lexsort((tiebreaker, corner_score[masked_image], distance))
     order = np.ascontiguousarray(order, dtype=np.int32)
 
-    table = np.ascontiguousarray(table, dtype=np.uint8)
     # Remove pixels not belonging to the medial axis
     _skeletonize_loop(result, i, j, order, table)
 
